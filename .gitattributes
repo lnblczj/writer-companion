@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.py text eol=lf
+*.cjs text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.txt text eol=lf
+*.cmd -text
+LICENSE text eol=lf
