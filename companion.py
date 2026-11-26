@@ -2,10 +2,19 @@ from __future__ import annotations
 import argparse,json,sys,traceback,os
 from pathlib import Path
 from library import Library,read_json,digest,atomic_json,now
+from imports import backup_batches
+from version import APP_VERSION
 
 
 def bootstrap(lib,home):
-    if not lib.books():lib.create_book('我的新作品')
+    if lib.books():return
+    snapshot=Path(home)/'migration'/'原工作台迁移快照.json'
+    if snapshot.exists():
+        raw=read_json(snapshot);batches=backup_batches(raw)
+        lib.import_batches(batches,raw,digest(json.dumps(raw,ensure_ascii=False,sort_keys=True)))
+        for b in lib.books():
+            lib.settings(b['id'],{'source_note':'已迁入原工作台第1—16章与7份资料的历史快照。请用作家助手最新导出更新；第12—16章题名据摘要恢复，请核对。'})
+    else:lib.create_book('我的新作品')
 
 
 def main():
@@ -20,7 +29,7 @@ def main():
     if not args.data_dir:bootstrap(lib,home)
     if args.self_check:
         import tkinter
-        print(json.dumps({'ok':True,'python':sys.version.split()[0],'tk':tkinter.TkVersion,'books':len(lib.books()),'library':str(lib.path)},ensure_ascii=False));lib.close();return
+        print(json.dumps({'ok':True,'version':APP_VERSION,'python':sys.version.split()[0],'tk':tkinter.TkVersion,'books':len(lib.books()),'library':str(lib.path)},ensure_ascii=False));lib.close();return
     import tkinter as tk
     from ui import Companion
     root=tk.Tk();app=Companion(root,lib,home);root.update_idletasks();atomic_json(data/'运行状态.json',dict(ready=True,pid=os.getpid(),title=root.title(),startedAt=now(),library=str(lib.path)))

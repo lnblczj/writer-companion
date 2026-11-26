@@ -5,7 +5,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, simpledialog
 
-from library import LibraryError, digest
+from library import LibraryError, Conflict, digest
 import client_reader
 
 
@@ -114,18 +114,13 @@ class ClientConnectionMixin:
             raise LibraryError('客户端有未缓存的章节正文，请在客户端下载/打开保存后重试。')
         if not snapshot['chapters']:
             raise LibraryError('该作品没有可读取的已保存章节。')
-        current = self.lib.docs(self.book_id, 'chapter')
-        for candidate in snapshot['chapters']:
-            linked = next((d for d in current if d.get('client_chapter_id') and d['client_chapter_id'] == candidate.get('client_chapter_id')), None)
-            if linked and candidate.get('number') is not None and linked['number'] != candidate['number']:
-                raise LibraryError('同一客户端章节的章号与本地不一致，请先核对本地章号，避免同步成重复章节。')
         before = snapshot_fingerprint(snapshot)
         binding = dict(db_path=account['db_path'], user_id=account['user_id'], book_id=source_book_id,
                        title=snapshot['title'])
         def guard():
             latest = client_reader.read_book(binding['db_path'], binding['user_id'], binding['book_id'])
             if latest.get('missing') or snapshot_fingerprint(latest) != before:
-                raise LibraryError('作家助手正文或章节目录在预览后已改变，请重新读取并核对。')
+                raise Conflict('作家助手正文或章节目录在预览后已改变，请重新读取并核对。')
         self.preview_sync(snapshot['chapters'], client_binding=binding, source_guard=guard)
 
     def sync_client(self):
@@ -133,7 +128,7 @@ class ClientConnectionMixin:
             self.run(lambda: _raise(LibraryError('请先选择本地作品。')))
             return
         binding = self.lib.book(self.book_id)['settings'].get('client_binding')
-        if not isinstance(binding, dict):
+        if not isinstance(binding, dict) or self.lib.book(self.book_id)['settings'].get('client_binding_needs_confirmation'):
             self.connect_client()
             return
         if not self.unsaved(): return

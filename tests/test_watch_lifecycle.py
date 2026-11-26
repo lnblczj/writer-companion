@@ -18,7 +18,8 @@ class WatchLifecycleTests(unittest.TestCase):
             app = Companion(root, library, folder)
             try:
                 pending = root.tk.call('after', 'info')
-                self.assertEqual(len(pending), 1)
+                self.assertIn(app.watch_job,pending)
+                self.assertIn(app.recovery_job,pending)
                 app.close()
                 self.assertFalse(root.tk.call('after', 'info'))
             finally:

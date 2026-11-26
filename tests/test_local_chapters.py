@@ -160,6 +160,20 @@ class LocalChapterTests(unittest.TestCase):
         self.assertEqual(new['source'], 'D:/export/book.docx')
         self.assertEqual(self.lib.versions(doc_id)[0]['doc']['number'], 1)
 
+    def test_invalid_chapter_number_is_refused_with_a_readable_message(self):
+        self.new()
+        doc_id = self.app.target_id
+        self.edit('未存正文')
+        for typed in ('', '   ', '第十一章', '1.5', '0', '100000'):
+            with self.subTest(typed=typed):
+                self.app.chapter_number.set(typed)
+                self.assertFalse(self.app.save_chapter())
+                self.assertEqual(self.errors[-1][0], '操作未完成')
+                self.assertEqual(self.errors[-1][1], '章号须为 1—99999 的整数。')
+        self.assertEqual(self.lib.doc(doc_id)['number'], 1)
+        self.assertEqual(self.lib.doc(doc_id)['content'], '')
+        self.assertEqual(self.app.text(self.app.body), '未存正文')
+
     def test_refresh_from_reference_save_does_not_clobber_dirty_chapter(self):
         self.new()
         self.edit('未存正文')

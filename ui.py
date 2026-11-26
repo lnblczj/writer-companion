@@ -9,6 +9,12 @@ from library import Library,LibraryError,uid,read_json,digest,now
 from imports import backup_batches,read_exports,folder_exports,split_chapters,memory_proposal,LABELS
 from context import build_packet,MODES
 from client_connection import ClientConnectionMixin
+from transfer import TransferMixin
+from recovery_controller import RecoveryController
+from recovery_ui import show_recovery
+from sync_conflicts import build_sync_plan
+from sync_conflicts_ui import show_sync_conflicts
+from version import APP_VERSION
 
 IMPORT_KINDS={'自动识别':'auto','正文':'chapter','资料':'reference'}
 
@@ -86,10 +92,10 @@ def write_system_clipboard(text):
             try:_kernel32.GlobalFree(handle)
             except Exception:pass
 
-class Companion(ClientConnectionMixin,ttk.Frame):
+class Companion(ClientConnectionMixin,TransferMixin,ttk.Frame):
     def __init__(self,root,library,home):
         super().__init__(root);self.root=root;self.lib=library;self.home=Path(home);self.book_id=None;self.target_id=None;self.ref_id=None;self.ref_baseline='';self.saved_response='';self.packet=None;self.packet_revision=None;self.packet_draft_revision=None;self.draft_id=None;self.chapter_loaded=None
-        root.title('作家助手 AI 辅助');root.geometry('1100x760');root.minsize(900,620)
+        root.title(f'作家助手 AI 辅助 v{APP_VERSION}');root.geometry('1100x760');root.minsize(900,620)
         style=ttk.Style(root);style.theme_use('clam')
         root.option_add('*Font',('Microsoft YaHei UI',10));style.configure('TFrame',background='#f4f7f8');style.configure('TLabel',background='#f4f7f8',foreground='#203740');style.configure('TButton',padding=(10,6));style.configure('Title.TLabel',font=('Microsoft YaHei UI',17,'bold'));style.configure('Accent.TButton',foreground='white',background='#246778');style.map('Accent.TButton',background=[('active','#327d90')]);style.configure('Treeview',rowheight=29);style.configure('Treeview.Heading',font=('Microsoft YaHei UI',10,'bold'))
         self.pack(fill='both',expand=True);self.columnconfigure(1,weight=1);self.rowconfigure(1,weight=1)
@@ -120,6 +126,11 @@ class Companion(ClientConnectionMixin,ttk.Frame):
         self.status=tk.StringVar(value='本地离线运行。先导入最新稿件，或选择一章准备资料。');ttk.Label(self,textvariable=self.status,wraplength=1050,padding=(12,8)).grid(row=2,column=0,columnspan=2,sticky='ew')
         root.protocol('WM_DELETE_WINDOW',self.close);root.report_callback_exception=self.callback_error
         self.refresh_books();self.watch_job=self.root.after(60000,self.watch_tick)
+        self.recovery_loaded=None
+        self.recovery=RecoveryController(lambda:Library(self.lib.path),self._recovery_status)
+        self.recovery_job=self.root.after(250,self._recovery_tick)
+        self.recovery_startup_job=self.root.after_idle(self.open_recovery) if self.lib.list_recovery() else None
+        self.root.bind('<Destroy>',self._recovery_destroy,add='+')
     def run(self,func):
         try:return func()
         except (LibraryError,OSError,ValueError,KeyError,TypeError,tk.TclError) as e:messagebox.showerror('操作未完成',str(e),parent=self.root);self.status.set(str(e));return None
@@ -135,7 +146,67 @@ class Companion(ClientConnectionMixin,ttk.Frame):
     def text(self,w):return w.get('1.0','end-1c')
     def _invalidate_packet(self):
         self.packet=None;self.packet_revision=None;self.packet_draft_revision=None
+    def _recovery_status(self,event):
+        if event.get('success'):
+            result=event.get('result') or {}
+            if result.get('saved_at'):self.recovery_note.set('恢复草稿已保存于 '+result['saved_at'][:19])
+        else:self.recovery_note.set('恢复草稿保存失败：'+str(event.get('error','请重试')))
+    def _recovery_tick(self):
+        try:
+            self._capture_recovery()
+            self.recovery.tick();self.recovery.poll()
+        except (OSError,LibraryError,RuntimeError) as exc:self.recovery_note.set('恢复草稿保存失败：'+str(exc))
+        self.recovery_job=self.root.after(250,self._recovery_tick)
+    def _capture_recovery(self):
+        if not hasattr(self,'recovery'):return
+        self.recovery.activate(self.book_id,self.target_id)
+        if self.chapter_changed():
+            self.recovery.update({**self.chapter_loaded,'number':self.chapter_number.get(),'title':self.chapter_title.get(),'part':self.chapter_part.get(),'content':self.text(self.body)})
+        elif self.recovery.states.get(self.recovery.current,{}).get('last') is not None:
+            self.recovery.discard_current()
+            self.recovery_note.set('编辑已回到正式版本；本会话恢复稿已清理。')
+    def _discard_editor_recovery(self):
+        if hasattr(self,'recovery'):
+            self._capture_recovery();self.recovery.discard_current()
+        row=getattr(self,'recovery_loaded',None)
+        if row:
+            self.lib.discard_recovery(row['book_id'],row['chapter_id'],row['session_id'],row['edit_seq'])
+            self.recovery_loaded=None
+    def open_recovery(self):
+        def act():
+            rows=self.lib.list_recovery()
+            if not rows:
+                self.recovery_note.set('没有待恢复草稿。');return
+            def current(row):return self.lib.doc(row['chapter_id'],row['book_id'])
+            def restore(row,edited):
+                if not self.unsaved():return False
+                saved=current(row)
+                if saved['revision']!=row.get('preview_revision',saved['revision']):raise LibraryError('恢复预览后正式版本已变，请重新打开恢复窗口。')
+                self.load_book(row['book_id']);self.show_chapter(row['chapter_id'])
+                self.chapter_number.set(str(edited['number']));self.chapter_title.set(edited['title']);self.chapter_part.set(edited['part']);self.set_text(self.body,edited['content'])
+                self.recovery_loaded=row;self._capture_recovery();self.tabs.select(self.snapshot_tab)
+                self.recovery_note.set('已恢复到编辑器，尚未正式保存。');return True
+            def discard(row):
+                self.lib.discard_recovery(row['book_id'],row['chapter_id'],row['session_id'],row['edit_seq'])
+                return True
+            return show_recovery(self.root,rows,current,restore,discard)
+        return self.run(act)
+    def _recovery_destroy(self,event):
+        if event.widget is self.root and hasattr(self,'recovery'):
+            try:self.recovery.close()
+            except (OSError,RuntimeError):pass
     def _stop_watch(self):
+        startup=getattr(self,'recovery_startup_job',None)
+        if startup:
+            try:self.root.after_cancel(startup)
+            except tk.TclError:pass
+            self.recovery_startup_job=None
+        recovery_job=getattr(self,'recovery_job',None)
+        if recovery_job:
+            try:self.root.after_cancel(recovery_job)
+            except tk.TclError:pass
+            self.recovery_job=None
+        if hasattr(self,'recovery'):self.recovery.close()
         # 窗口关闭后定时器不得再触发，否则会重复打印“invalid command name”错误。
         job=getattr(self,'watch_job',None)
         if job:
@@ -165,6 +236,10 @@ class Companion(ClientConnectionMixin,ttk.Frame):
         for label,var,width in [('章号',self.chapter_number,6),('标题',self.chapter_title,25),('分卷',self.chapter_part,18)]:
             ttk.Label(row,text=label).pack(side='left');ttk.Entry(row,textvariable=var,width=width).pack(side='left',padx=4)
         self.body=self.box(f);self.body.pack(fill='both',expand=True)
+        self.recovery_note=tk.StringVar();ttk.Label(f,textvariable=self.recovery_note,wraplength=750).pack(anchor='w')
+        ttk.Button(f,text='查看恢复草稿',command=self.open_recovery).pack(anchor='w')
+        self.transfer_note=tk.StringVar();ttk.Label(f,textvariable=self.transfer_note,wraplength=750).pack(anchor='w')
+        extra=self.toolbar(f);ttk.Button(extra,text='复制标题与正文',command=self.copy_chapter_transfer).pack(side='left');ttk.Button(extra,text='批量导出章节',command=self.export_chapters_transfer).pack(side='left',padx=4);ttk.Button(extra,text='标记已转回',command=self.mark_chapter_returned).pack(side='left')
         row=self.toolbar(f);ttk.Button(row,text='新建章节',command=self.new_chapter).pack(side='left');ttk.Button(row,text='保存正文（保留旧版）',command=self.save_chapter).pack(side='left',padx=6);ttk.Button(row,text='导出本章 TXT',command=self.export_chapter).pack(side='left')
         r=self.toolbar(f);ttk.Button(r,text='复制本章正文',command=lambda:self.copy(self.text(self.body))).pack(side='left');ttk.Button(r,text='查看本地旧版本',command=self.show_versions).pack(side='left',padx=6)
         ttk.Label(f,text='本地章节可直接编写与保存。导入章节保留来源；本地保存不会自动写回作家助手。',wraplength=750).pack(anchor='w')
@@ -198,7 +273,7 @@ class Companion(ClientConnectionMixin,ttk.Frame):
         for key,label in [('genre','题材'),('pov','视角'),('style','文风'),('rules','写作规则与禁忌')]:
             ttk.Label(f,text=label).pack(anchor='w');w=self.box(f,height=2);w.pack(fill='x',pady=(3,8));self.settings_vars[key]=w
         row=self.toolbar(f);ttk.Button(row,text='保存本书设置',command=self.save_settings).pack(side='left');ttk.Button(row,text='打开本地资料目录',command=self.open_data_dir).pack(side='left',padx=6)
-        ttk.Label(f,text='使用步骤\n1. 在作家助手保存后直接连接并预览整书；也可直接新建本地章节。\n2. 确认同步或保存本地正文，选择本次章节并核对纲要与人物记忆。\n3. 准备资料包并复制到 AI 对话，再把返回内容存成独立草稿。\n4. 核对新稿后复制回作家助手；整理记忆任务的 JSON 可预览后确认。\n\n直接连接只读客户端已保存且本机缓存的正文，不运行客户端迁移或写回。TXT/MD/DOCX与剪贴板仍可导入。所有本地资料和历史保存在 data/library.sqlite3。',wraplength=750,justify='left').pack(anchor='w',pady=6)
+        ttk.Label(f,text=f'版本 {APP_VERSION} · 本地离线运行\n使用步骤\n1. 在作家助手保存后直接连接并预览整书；也可直接新建本地章节。\n2. 确认同步或保存本地正文，选择本次章节并核对纲要与人物记忆。\n3. 准备资料包并复制到 AI 对话，再把返回内容存成独立草稿。\n4. 核对新稿后复制回作家助手；整理记忆任务的 JSON 可预览后确认。\n\n直接连接只读客户端已保存且本机缓存的正文，不运行客户端迁移或写回。TXT/MD/DOCX与剪贴板仍可导入。所有本地资料和历史保存在 data/library.sqlite3。',wraplength=750,justify='left').pack(anchor='w',pady=6)
     def open_data_dir(self):
         """打开当前实际使用的资料目录：默认启动是 home/data，传 --data-dir 时是该目录。"""
         def act():
@@ -242,12 +317,20 @@ class Companion(ClientConnectionMixin,ttk.Frame):
         answer=messagebox.askyesnocancel('正文有未保存修改','是否保存当前章节的正文、标题和分卷？',parent=self.root)
         if answer is None:return False
         if answer:return bool(self.save_chapter())
+        try:self._discard_editor_recovery()
+        except (OSError,LibraryError) as exc:
+            self.status.set(str(exc));messagebox.showerror('未放弃编辑',str(exc),parent=self.root);return False
         self.display_chapter(self.chapter_loaded)
         return True
     def display_chapter(self,d):
+        restored=getattr(self,'recovery_loaded',None)
+        if restored and (restored['book_id'],restored['chapter_id'])!=(d['book_id'],d['id']):self.recovery_loaded=None
         self.chapter_loaded=dict(d);self.target_id=d['id']
+        if hasattr(self,'recovery'):self.recovery.activate(d['book_id'],d['id'])
+        if hasattr(self,'recovery_note'):self.recovery_note.set('正式保存于 '+d.get('updated_at','')[:19])
         self.chapter_number.set(str(d['number']));self.chapter_title.set(d['title']);self.chapter_part.set(d.get('part','第一部分'))
         self.snapshot_title.set(d['title']);self.snapshot_info.set(f"{d.get('part','第一部分')} · 第{d['number']}章 · {len(d['content']):,}字符 · 本地版本 {d['revision']}\n来源：{d.get('source','')}\n保存：{d.get('updated_at','')[:19]}");self.set_text(self.body,d['content'])
+        self.refresh_transfer_note()
     def show_chapter(self,id):
         if self.chapter_changed():
             if id==self.target_id:return True
@@ -263,11 +346,17 @@ class Companion(ClientConnectionMixin,ttk.Frame):
             if not self.chapter_loaded:raise LibraryError('请先新建或选择章节。')
             if not self.chapter_changed():return True
             if not self.chapter_part.get().strip():raise LibraryError('请填写章节所属分卷。')
-            n=int(self.chapter_number.get());old=self.chapter_loaded
+            try:n=int(str(self.chapter_number.get()).strip())
+            except (TypeError,ValueError):raise LibraryError('章号须为 1—99999 的整数。') from None
+            if not 1<=n<=99999:raise LibraryError('章号须为 1—99999 的整数。')
+            old=self.chapter_loaded
             metadata_changed=(n!=old['number'] or self.chapter_title.get()!=old['title'] or self.chapter_part.get()!=old.get('part','第一部分'))
             if metadata_changed and (old.get('client_chapter_id') or old.get('source')!='作者本地章节'):
                 if not messagebox.askokcancel('确认修改导入章节信息','修改章号、标题或分卷会保留原来源关联。再次导入可能按原客户端章号匹配；请核对同步预览后再确认。是否保存本次修改？',parent=self.root):return False
-            d=self.lib.save({**old,'number':n,'title':self.chapter_title.get(),'part':self.chapter_part.get(),'content':self.text(self.body)})
+            self._capture_recovery()
+            changed={**old,'number':n,'title':self.chapter_title.get(),'part':self.chapter_part.get(),'content':self.text(self.body)}
+            d=self.lib.save_chapter_with_recovery_cleanup(changed,self.recovery.session_id,self.recovery.edit_seq,recovered=self.recovery_loaded)
+            self.recovery.saved();self.recovery_loaded=None
             self.display_chapter(d);self._invalidate_packet();self.refresh_docs(d['id']);self.status.set('章节已保存，旧版本保留；需要 AI 协作时请重新准备资料包。');return True
         return self.run(act)
     def new_chapter(self):
@@ -324,7 +413,27 @@ class Companion(ClientConnectionMixin,ttk.Frame):
                 previous=n if type(n)==int and 1<=n<=99999 else None
             resolved.append(doc)
         return resolved,pending
+    def preview_client_sync(self,candidates,binding,source_guard):
+        if not self.book_id:raise LibraryError('请先选择作品。')
+        if not self.unsaved():return
+        resolved=self.number_candidates(candidates)
+        if resolved is None:return
+        candidates,number_map=resolved;book_id=self.book_id
+        context=self.lib.make_sync_context(book_id,candidates,binding,'fresh-read-guard')
+        plan=build_sync_plan(context)
+        plan['heading']='客户端作品：'+binding['title']+' → 本地作品：'+self.lib.book(book_id)['title']
+        def commit(decisions):
+            if self.book_id!=book_id:raise LibraryError('当前作品已改变，请重新预览。')
+            if not self.unsaved():return False
+            n=self.lib.commit_sync(plan,decisions,source_guard,number_map)
+            if n:self._invalidate_packet()
+            self.refresh_docs();self.refresh_transfer_note()
+            self.status.set(f'同步完成：{n}章有变化；暂缓章节保留原状。')
+            return True
+        return show_sync_conflicts(self.root,plan,commit)
+
     def preview_sync(self,candidates,folder=None, *, kind="auto", client_binding=None, source_guard=None):
+        if client_binding:return self.preview_client_sync(candidates,client_binding,source_guard)
         if not self.book_id:raise LibraryError('请先新建一部作品。')
         if not self.unsaved():return
         resolved=self.number_candidates(candidates)
@@ -585,4 +694,10 @@ class Companion(ClientConnectionMixin,ttk.Frame):
     def close(self):
         if not self.unsaved():return
         if self.book_id:self.save_settings()
-        self._stop_watch();self.lib.close();self.root.destroy()
+        try:
+            self._capture_recovery();self._stop_watch()
+        except (OSError,LibraryError) as exc:
+            self.status.set(str(exc));messagebox.showerror('尚未关闭',str(exc),parent=self.root)
+            if not self.recovery_job:self.recovery_job=self.root.after(250,self._recovery_tick)
+            return
+        self.lib.close();self.root.destroy()

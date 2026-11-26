@@ -4,7 +4,7 @@ import json, sqlite3, uuid, hashlib, os, tempfile
 from pathlib import Path
 from datetime import datetime, timezone
 
-FORMAT='writer-companion-v1'
+FORMAT='writer-companion-v2'
 JSON_MAX_BYTES=128*1024*1024
 KINDS={'chapter','reference','draft'}
 REF_TYPES={'world','outline','characters','knowledge','threads','summary','workflow','other'}
@@ -42,7 +42,9 @@ def atomic_json(path,value):
     finally:
         if Path(tmp).exists(): Path(tmp).unlink()
 
-class Library:
+from writing_state import WritingStateMixin
+
+class Library(WritingStateMixin):
     def __init__(self,path):
         self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(self.path,timeout=10)
@@ -55,6 +57,7 @@ class Library:
         CREATE TABLE IF NOT EXISTS imports(fingerprint TEXT PRIMARY KEY,book_ids TEXT NOT NULL,original TEXT NOT NULL,imported_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         ''')
+        self._init_writing_state()
     def close(self): self.db.close()
     def books(self):
         return [dict(id=r['id'],title=r['title'],settings=json.loads(r['settings'])) for r in self.db.execute('SELECT * FROM books ORDER BY rowid')]
@@ -206,7 +209,10 @@ class Library:
     def backup(self,path):
         # Save the logical library, including histories and original imported archives.
         # 档案按规范文本写出：同一逻辑原文每轮备份字节一致，恢复时 json.loads 一次即等于原件。
-        payload=dict(format=FORMAT,exportedAt=now(),books=self.books(),docs=[json.loads(r[0]) for r in self.db.execute('SELECT data FROM docs')],versions=[dict(r) for r in self.db.execute('SELECT * FROM versions')],imports=[dict(r,original=self._archive_text(r['original'])) for r in self.db.execute('SELECT * FROM imports')])
+        with self.db:
+            self.db.execute('BEGIN')
+            payload=dict(format=FORMAT,exportedAt=now(),books=self.books(),docs=[json.loads(r[0]) for r in self.db.execute('SELECT data FROM docs')],versions=[dict(r) for r in self.db.execute('SELECT * FROM versions')],imports=[dict(r,original=self._archive_text(r['original'])) for r in self.db.execute('SELECT * FROM imports')])
+            payload['writing_state']=self.writing_export()
         atomic_json(path,payload)
         return payload
     def import_batches(self,batches,original,fingerprint):
@@ -222,7 +228,9 @@ class Library:
                 if batch.get('id'):
                     if batch['id'] in book_idmap:raise LibraryError('备份中的作品编号重复。')
                     book_idmap[batch['id']]=b_id
-                self.db.execute('INSERT INTO books VALUES(?,?,?)',(b_id,batch['title'],json.dumps(batch.get('settings',{}),ensure_ascii=False)))
+                restored_settings=dict(batch.get('settings',{}))
+                if restored_settings.get('client_binding'):restored_settings['client_binding_needs_confirmation']=True
+                self.db.execute('INSERT INTO books VALUES(?,?,?)',(b_id,batch['title'],json.dumps(restored_settings,ensure_ascii=False)))
                 fresh={d['id']:uid('doc') for d in batch['docs']}
                 if len(fresh)!=len(batch['docs']) or set(fresh)&set(idmap):raise LibraryError('备份中的文稿编号重复。')
                 idmap.update(fresh)
@@ -258,6 +266,7 @@ class Library:
                     if 'sources' in doc:copy['sources']=[{**x,'id':fresh[x['id']]} for x in sources]
                     if 'source_hashes' in doc:copy['source_hashes']={fresh[k]:v for k,v in hashes.items()}
                     self.db.execute('INSERT INTO versions(doc_id,book_id,data,saved_at) VALUES(?,?,?,?)',(mapped,b_id,json.dumps(copy,ensure_ascii=False),v.get('saved_at') or now()))
+            self.writing_restore(original,book_idmap,idmap)
             # 本份备份自身的档案：规范文本存放，逻辑原文与元数据都保留。
             self.db.execute('INSERT INTO imports VALUES(?,?,?,?)',(fingerprint,json.dumps(ids),self._archive_text(original),now()))
             # 完整备份里的原始导入档案同样恢复：保留原指纹、导入时间与重映射后的作品关系，

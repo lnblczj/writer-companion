@@ -28,7 +28,7 @@ class ClientConnectionTests(unittest.TestCase):
             client_chapter_id='cc-1', client_raw_content='甲书已保存正文。\n尾行', _number_key='stable-client-key')])
         self.previews = []
         self.errors = []
-        self.patches = [patch.object(self.app, 'preview_dialog', side_effect=lambda *x:self.previews.append(x)),
+        self.patches = [patch('ui.show_sync_conflicts', side_effect=self.capture_preview),
                         patch('ui.messagebox.showerror', side_effect=lambda *a,**k:self.errors.append(a))]
         for p in self.patches:p.start()
 
@@ -38,6 +38,17 @@ class ClientConnectionTests(unittest.TestCase):
         self.root.destroy()
         self.lib.close()
         self.temp.cleanup()
+
+    def capture_preview(self, root, plan, commit):
+        def confirm():
+            decisions={}
+            for e in plan['entries']:
+                if e['remote'] is None:continue
+                choice={'action':e['default_action'] or 'remote'}
+                if e.get('association_candidate'):choice['associate_id']=e['association_candidate']['id']
+                decisions[e['entry_id']]=choice
+            return commit(decisions)
+        self.previews.append(('sync',plan.get('heading',''),plan,confirm))
 
     def preview(self, snapshot=None):
         with patch('ui.simpledialog.askinteger', return_value=7):
@@ -133,7 +144,11 @@ class ClientConnectionTests(unittest.TestCase):
         self.preview();self.confirm()
         d=self.lib.docs(self.a,'chapter')[0]
         self.lib.save({**d,'number':9});self.app.refresh_docs()
-        with self.assertRaisesRegex(LibraryError,'章号与本地不一致'):self.preview()
+        self.preview()
+        entries=self.previews[-1][2]['entries']
+        self.assertEqual(entries[0]['status'],'local_updated')
+        self.confirm()
+        self.assertEqual(self.lib.docs(self.a,'chapter')[0]['number'],9)
         self.assertEqual(len(self.lib.docs(self.a,'chapter')),1)
 
     def test_snapshot_is_sensitive_to_raw_content_and_order(self):

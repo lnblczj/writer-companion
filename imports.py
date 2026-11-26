@@ -185,9 +185,9 @@ def normalize_doc(raw,parts,local=False):
 def backup_batches(raw):
     if not isinstance(raw,dict) or not isinstance(raw.get('docs'),list):raise LibraryError('请选择工作台 JSON 备份或辅助工具备份。')
     fmt=raw.get('format')
-    if fmt not in {FORMAT,'novel-workbench-backup-v1','novel-workbench-v1','novel-workbench-v2',None}:raise LibraryError('不支持的备份格式。')
+    if fmt not in {FORMAT,'writer-companion-v1','novel-workbench-backup-v1','novel-workbench-v1','novel-workbench-v2',None}:raise LibraryError('不支持的备份格式。')
     if len(raw['docs'])>5000:raise LibraryError('文稿数量超过导入上限。')
-    local=fmt==FORMAT
+    local=fmt in {FORMAT,'writer-companion-v1'}
     books=raw.get('books') or ([raw['book']] if raw.get('book') else [d for d in raw['docs'] if d.get('kind')=='book'])
     if not books:books=[dict(id='book-main',title='茧（导入快照）')]
     if not isinstance(books,list) or len(books)>100:raise LibraryError('作品信息格式不正确。')
